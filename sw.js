@@ -1,5 +1,5 @@
-const CACHE='shiftking-pwa-v1.10';
-const ASSETS=['./index.html','./manifest.webmanifest?v=1.10','./icon-v19-192.png?v=1.9','./icon-v19-512.png?v=1.9','./start-whistle.wav'];
+const CACHE='shiftking-pwa-v2.1';
+const ASSETS=['./index.html','./manifest.webmanifest?v=2.1','./icon-v20-192.png','./icon-v20-512.png','./start-whistle.wav'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS.map(path=>new Request(path,{cache:'reload'})))).then(()=>self.skipWaiting()))});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('shiftking-pwa-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()))});
 self.addEventListener('fetch',e=>{if(e.request.method!=='GET'||new URL(e.request.url).origin!==self.location.origin)return;
