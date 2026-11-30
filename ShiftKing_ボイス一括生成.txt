@@ -1,0 +1,97 @@
+﻿& {
+$ErrorActionPreference = 'Stop'
+$base = 'http://127.0.0.1:50021'
+$wc = New-Object System.Net.WebClient
+$wc.Encoding = [System.Text.Encoding]::UTF8
+$wc.Proxy = $null
+try {
+  $speakers = $wc.DownloadString("$base/speakers") | ConvertFrom-Json
+  $style = @{}
+  foreach ($pair in @(@('四国めたん','ツンツン'),@('ずんだもん','ノーマル'),@('春日部つむぎ','ノーマル'),@('東北ずん子','ノーマル'),@('東北きりたん','ノーマル'))) {
+    $person = @($speakers | Where-Object {$_.name -eq $pair[0]})
+    if ($person.Count -ne 1) { throw "VOICEVOXに $($pair[0]) が見つかりません" }
+    $selected = @($person[0].styles | Where-Object {$_.name -eq $pair[1]})
+    if ($selected.Count -ne 1) { throw "音声スタイル $($pair[1]) が見つかりません" }
+    $style[$pair[0]] = $selected[0].id
+  }
+  Add-Type -AssemblyName System.Windows.Forms
+  $dialog = New-Object System.Windows.Forms.OpenFileDialog
+  $dialog.Title = 'ShiftKing_voice_data.json を選択してください'
+  $dialog.Filter = 'JSON (*.json)|*.json'
+  if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+  $items = Get-Content -LiteralPath $dialog.FileName -Raw -Encoding UTF8 | ConvertFrom-Json
+  $dialog.Dispose()
+  if (@($items).Count -ne 177) { throw '台本は177種類必要です' }
+  if (@($items | Where-Object {$_.id -notmatch '^(H0[1-8]_(N[12]|R[1-4]|SR[1-8]|SSR([1-9]|10|11))|B_(SR[1-7]|SSR[1-8]))$'}).Count -gt 0) { throw '台本のIDが不正です' }
+  $out = Join-Path ([Environment]::GetFolderPath('Desktop')) 'ShiftKing_Voices_v5'
+  [void][IO.Directory]::CreateDirectory($out)
+  function Get-Pcm([byte[]]$wav) {
+    if ($wav.Length -lt 44 -or [Text.Encoding]::ASCII.GetString($wav,0,4) -ne 'RIFF' -or [Text.Encoding]::ASCII.GetString($wav,8,4) -ne 'WAVE') { throw 'WAV header invalid' }
+    $offset = 12; $formatOK = $false; $pcm = $null
+    while ($offset + 8 -le $wav.Length) {
+      $name = [Text.Encoding]::ASCII.GetString($wav,$offset,4)
+      $length = [BitConverter]::ToUInt32($wav,$offset+4)
+      $pos = $offset + 8
+      if ($length -gt ($wav.Length - $pos)) { throw 'WAV chunk invalid' }
+      if ($name -eq 'fmt ') {
+        if ($length -lt 16) { throw 'WAV format invalid' }
+        $formatOK = ([BitConverter]::ToUInt16($wav,$pos) -eq 1 -and [BitConverter]::ToUInt16($wav,$pos+2) -eq 1 -and [BitConverter]::ToUInt32($wav,$pos+4) -eq 24000 -and [BitConverter]::ToUInt16($wav,$pos+14) -eq 16)
+      }
+      if ($name -eq 'data') { $pcm = New-Object byte[] ([int]$length); [Array]::Copy($wav,$pos,$pcm,0,[int]$length) }
+      $offset = $pos + $length + ($length % 2)
+    }
+    if (!$formatOK -or $null -eq $pcm -or $pcm.Length % 2 -ne 0) { throw 'Expected 24000 Hz, mono, PCM16 WAV' }
+    return ,$pcm
+  }
+  function Write-Wav([string]$path,[byte[]]$pcm) {
+    $stream = [IO.File]::Create($path)
+    $writer = New-Object IO.BinaryWriter($stream)
+    try {
+      $writer.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $writer.Write([int](36+$pcm.Length)); $writer.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); $writer.Write([int]16)
+      $writer.Write([int16]1); $writer.Write([int16]1); $writer.Write([int]24000); $writer.Write([int]48000); $writer.Write([int16]2); $writer.Write([int16]16)
+      $writer.Write([Text.Encoding]::ASCII.GetBytes('data')); $writer.Write([int]$pcm.Length); $writer.Write($pcm)
+    } finally { $writer.Dispose() }
+  }
+  # Short original two-note notification sound for main work only.
+  $chimeStream = New-Object IO.MemoryStream
+  $chimeWriter = New-Object IO.BinaryWriter($chimeStream)
+  for ($j=0; $j -lt 9120; $j++) {
+    $t=$j/24000.0; $sample=0.0
+    foreach ($tone in @(@(784,0.0,0.14),@(1047,0.12,0.19))) {
+      $x=$t-$tone[1]; $d=$tone[2]
+      if ($x -ge 0 -and $x -lt $d) { $sample += 0.14*[Math]::Min(1.0,$x/0.015)*[Math]::Max(0.0,1-$x/$d)*[Math]::Sin(2*[Math]::PI*$tone[0]*$x) }
+    }
+    $chimeWriter.Write([int16]($sample*32767))
+  }
+  $chime = $chimeStream.ToArray(); $chimeWriter.Dispose()
+  $i = 0
+  foreach ($item in $items) {
+    $i++; $path = Join-Path $out ($item.id + '.wav')
+    if (Test-Path -LiteralPath $path) { try { $null = Get-Pcm ([IO.File]::ReadAllBytes($path)); Write-Host "$i/177 既存: $($item.id)"; continue } catch {} }
+    Write-Host "$i/177 生成: $($item.id)"
+    $mem = New-Object IO.MemoryStream
+    try {
+      if ($item.id.StartsWith('H')) { $mem.Write($chime,0,$chime.Length) }
+      foreach ($line in $item.lines) {
+        $id = $style[$line.speaker]
+        $text = [Uri]::EscapeDataString($line.text)
+        $wc.Headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        $query = $wc.UploadString("$base/audio_query?text=$text&speaker=$id",'POST','') | ConvertFrom-Json
+        $query.outputSamplingRate = 24000; $query.outputStereo = $false
+        $query.prePhonemeLength = 0.08; $query.postPhonemeLength = 0.12
+        $query.speedScale = 1.0; $query.intonationScale = 1.05
+        $wc.Headers['Content-Type'] = 'application/json'
+        $body = [Text.Encoding]::UTF8.GetBytes(($query | ConvertTo-Json -Depth 100 -Compress))
+        $wav = $wc.UploadData("$base/synthesis?speaker=$id",'POST',$body)
+        [byte[]]$pcm = Get-Pcm $wav
+        $mem.Write($pcm,0,$pcm.Length)
+      }
+      $tmp = $path + '.tmp'
+      Write-Wav $tmp ($mem.ToArray())
+      Move-Item -LiteralPath $tmp -Destination $path -Force
+    } finally { $mem.Dispose() }
+  }
+  Write-Host "完了: $out" -ForegroundColor Green
+} catch { Write-Host "中断: $($_.Exception.Message)" -ForegroundColor Red; Write-Host 'VOICEVOXを起動してから再実行してください。生成済みWAVは再利用します。' }
+finally { $wc.Dispose() }
+}
